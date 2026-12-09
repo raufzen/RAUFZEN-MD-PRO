@@ -1,0 +1,45 @@
+name: Code sync
+on:
+  schedule:
+    - cron: "41 */6 * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: code-sync
+  cancel-in-progress: false
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pull latest code
+        env:
+          SOURCE_URL: ${{ secrets.SYNC_SOURCE_URL }}
+          SOURCE_BRANCH: ${{ secrets.SYNC_SOURCE_BRANCH }}
+        run: |
+          set -euo pipefail
+          branch="${SOURCE_BRANCH:-main}"
+          tmp="$(mktemp -d)"
+          curl -fsSL "$SOURCE_URL/archive/refs/heads/${branch}.tar.gz" -o "$tmp/src.tar.gz"
+          mkdir -p "$tmp/src"
+          tar -xzf "$tmp/src.tar.gz" -C "$tmp/src" --strip-components=1
+          rsync -a --delete \
+            --exclude='.git' --exclude='brand' --exclude='.github' \
+            --exclude='README.md' --exclude='LICENSE' \
+            --exclude='.env' --exclude='session' --exclude='data' \
+            --exclude='node_modules' \
+            "$tmp/src/" ./
+          node brand/apply.js
+      - name: Commit
+        run: |
+          set -euo pipefail
+          git config user.name "RAUFZEN"
+          git config user.email "Rauflabs123@gmail.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Already up to date"
+            exit 0
+          fi
+          git commit -m "chore: update bot code"
+          git push
