@@ -1,6 +1,6 @@
 import 'dotenv/config';
 
-import fs, { existsSync, mkdirSync, rmSync } from 'fs';
+import fs, { existsSync, mkdirSync } from 'fs';
 import path, { dirname } from 'path';
 import chalk from 'chalk';
 import syntaxerror from 'syntax-error';
@@ -12,16 +12,19 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 import { smsg } from './lib/myfunc.js';
 import { compileAll } from './lib/compile.js';
-import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, Browsers, jidDecode, jidNormalizedUser, makeCacheableSignalKeyStore, delay } from '@whiskeysockets/baileys';
+import makeWASocket, { DisconnectReason, fetchLatestBaileysVersion, Browsers, jidDecode, jidNormalizedUser, makeCacheableSignalKeyStore, delay, WAMessageStubType } from '@whiskeysockets/baileys';
 import NodeCache from 'node-cache';
 import pino from 'pino';
 import config from './config.js';
 import store from './lib/lightweight_store.js';
+import { openAuthState, clearAuthState } from './lib/authState.js';
+import { rememberServerId } from './lib/channel.js';
 import SaveCreds from './lib/session.js';
 import { server, PORT } from './lib/server.js';
 import { printLog } from './lib/print.js';
 import { writeErrorLog } from './lib/logger.js';
 import { handleMessages, handleGroupParticipantUpdate, handleStatus, handleCall } from './lib/messageHandler.js';
+import { handleMessageRevocation } from './plugins/antidelete.js';
 import commandHandler from './lib/commandHandler.js';
 store.readFromFile();
 setInterval(() => store.writeToFile(), config.storeWriteInterval || 10000);
@@ -88,12 +91,17 @@ if (process.stdin.isTTY && !config.pairingNumber) {
     rl.on('close', () => { rlClosed = true; });
 }
 const question = (text) => {
-    if (rl && !rlClosed) {
-        return new Promise((resolve) => rl.question(text, resolve));
+    if (!rl || rlClosed) {
+        if (!process.stdin.isTTY)
+            return Promise.resolve(config.ownerNumber || phoneNumber);
+        rl = readline.createInterface({
+            input: process.stdin,
+            output: process.stdout
+        });
+        rl.on('close', () => { rlClosed = true; });
+        rlClosed = false;
     }
-    else {
-        return Promise.resolve(config.ownerNumber || phoneNumber);
-    }
+    return new Promise((resolve) => rl.question(text, resolve));
 };
 process.on('exit', () => {
     if (rl && !rlClosed)
@@ -113,6 +121,9 @@ function ensureSessionDirectory() {
 }
 function hasValidSession() {
     try {
+        if (existsSync(path.join(__dirname, 'session.db'))) {
+            return true;
+        }
         const credsPath = path.join(__dirname, 'session', 'creds.json');
         if (!existsSync(credsPath))
             return false;
@@ -129,10 +140,7 @@ function hasValidSession() {
             }
             if (creds.registered === false) {
                 printLog('warning', 'Session not registered. Clearing for fresh pairing...');
-                try {
-                    rmSync(path.join(__dirname, 'session'), { recursive: true, force: true });
-                }
-                catch (_e) { /* ignore */ }
+                clearAuthState(path.join(__dirname, 'session'), path.join(__dirname, 'session.db'));
                 return false;
             }
             printLog('success', 'Valid and registered session credentials found');
@@ -186,7 +194,7 @@ async function startRaufzenDev() {
         const { version } = await fetchLatestBaileysVersion();
         ensureSessionDirectory();
         await delay(1000);
-        const { state, saveCreds } = await useMultiFileAuthState(`./session`);
+        const { state, saveCreds } = await openAuthState({ dbPath: './session.db' });
         const _saveCreds = async () => {
             ensureSessionDirectory();
             await saveCreds();
@@ -208,7 +216,9 @@ async function startRaufzenDev() {
             getMessage: async (key) => {
                 const jid = jidNormalizedUser(key.remoteJid);
                 const msg = await store.loadMessage(jid, key.id);
-                return msg?.message || "";
+                if (!msg || Boolean(msg.key?.fromMe) !== Boolean(key.fromMe))
+                    return undefined;
+                return msg.message || undefined;
             },
             msgRetryCounterCache,
             defaultQueryTimeoutMs: 60000,
@@ -266,6 +276,8 @@ async function startRaufzenDev() {
                 mek.message = (Object.keys(mek.message)[0] === 'ephemeralMessage')
                     ? mek.message.ephemeralMessage.message
                     : mek.message;
+                if (mek.key?.remoteJid?.endsWith('@newsletter'))
+                    rememberServerId(mek.key.id, mek.key.server_id);
                 if (mek.key && mek.key.remoteJid === 'status@broadcast') {
                     await handleStatus(RaufzenDev, chatUpdate);
                     return;
@@ -355,12 +367,12 @@ async function startRaufzenDev() {
             else if (process.env.PAIRING_NUMBER) {
                 phoneNumberInput = process.env.PAIRING_NUMBER;
             }
-            else if (rl && !rlClosed) {
+            else if (process.stdin.isTTY) {
                 phoneNumberInput = await question(chalk.bgBlack(chalk.greenBright(`Please type your WhatsApp number 😍\nFormat: 923001234567 (without + or spaces) : `)));
             }
             else {
                 phoneNumberInput = phoneNumber;
-                printLog('info', `Using default phone number: ${phoneNumberInput}`);
+                printLog('info', `Using default phone number: ${phoneNumberInput} (set PAIRING_NUMBER to override)`);
             }
             phoneNumberInput = phoneNumberInput.replace(/[^0-9]/g, '');
             const pn = PhoneNumber(`+${ phoneNumberInput}`);
@@ -383,10 +395,7 @@ async function startRaufzenDev() {
                 }
                 catch (error) {
                     if (attempt < 3) {
-                        try {
-                            rmSync('./session', { recursive: true, force: true });
-                        }
-                        catch (_e) { /* ignore */ }
+                        clearAuthState('./session', './session.db');
                         await delay(3000);
                         startRaufzenDev();
                     }
@@ -413,6 +422,13 @@ async function startRaufzenDev() {
         RaufzenDev.ev.on('connection.update', async (s) => {
             const { connection, lastDisconnect, qr } = s;
             if (qr) {
+                if (isRegistered) {
+                    printLog('warning', 'Session rejected by WhatsApp. Clearing and starting fresh pairing...');
+                    clearAuthState('./session', './session.db');
+                    await delay(3000);
+                    startRaufzenDev();
+                    return;
+                }
                 if (!pairingCode) {
                     try {
                         console.log(await QRCode.toString(qr, { type: 'terminal', small: true }));
@@ -472,12 +488,13 @@ async function startRaufzenDev() {
             }
             if (connection === 'close') {
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
+                if (statusCode === DisconnectReason.connectionReplaced) {
+                    printLog('error', 'Connection replaced by another session. Close the other session before reconnecting.');
+                    return;
+                }
                 const shouldReconnect = statusCode !== DisconnectReason.loggedOut && statusCode !== 401;
                 if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
-                    try {
-                        rmSync('./session', { recursive: true, force: true });
-                    }
-                    catch (_e) { /* ignore */ }
+                    clearAuthState('./session', './session.db');
                     await delay(3000);
                     startRaufzenDev();
                     return;
@@ -500,6 +517,15 @@ async function startRaufzenDev() {
         });
         RaufzenDev.ev.on('messages.reaction', async (reaction) => {
             await handleStatus(RaufzenDev, reaction);
+        });
+        RaufzenDev.ev.on('messages.update', async (updates) => {
+            for (const { key, update } of updates) {
+                if (key?.remoteJid?.endsWith('@newsletter'))
+                    rememberServerId(key.id, update?.key?.server_id || key.server_id);
+                if (update?.messageStubType === WAMessageStubType.REVOKE) {
+                    await handleMessageRevocation(RaufzenDev, { message: { protocolMessage: { key } }, participant: key.participant, key });
+                }
+            }
         });
         return RaufzenDev;
     }
@@ -527,23 +553,6 @@ async function main() {
     });
 }
 main();
-// Session cleanup interval
-const sessionDir = path.join(process.cwd(), 'session');
-setInterval(() => {
-    if (!fs.existsSync(sessionDir))
-        return;
-    fs.readdir(sessionDir, (err, files) => {
-        if (err)
-            return;
-        for (const file of files) {
-            if (file === 'creds.json')
-                continue;
-            if (file.startsWith('app-state-sync-key-'))
-                continue;
-            fs.unlink(path.join(sessionDir, file), () => { });
-        }
-    });
-}, 3 * 60 * 1000);
 // Temp folder setup
 const customTemp = path.join(process.cwd(), 'temp');
 if (!fs.existsSync(customTemp))
