@@ -17,6 +17,11 @@ export default {
     category: 'general',
     description: 'Fetch recent WhatsApp channel posts',
     usage: '.channelfetch <jid> [count] [live]',
+    ownerOnly: false,
+    groupOnly: false,
+    adminOnly: false,
+    isPrefixless: false,
+    cooldown: 5,
     async handler(sock, message, args, context) {
         const chatId = context.chatId || message.key.remoteJid;
         const channelInfo = context.channelInfo || {};
@@ -42,6 +47,9 @@ export default {
                 text += JSON.stringify(node).slice(0, 3000);
             }
             if (args.includes('live')) {
+                if (!context.isOwnerOrSudoCheck) {
+                    return await sock.sendMessage(chatId, { text: '❌ Only the bot owner can subscribe to live updates.', ...channelInfo }, { quoted: message });
+                }
                 const sub = await sock.subscribeNewsletterUpdates(jid);
                 text += `\n\n🔔 Live updates: ${sub?.duration ? `subscribed for ${sub.duration}s` : 'not available'}`;
             }

@@ -8,8 +8,11 @@ import { parsePhoneNumber as PhoneNumber } from 'awesome-phonenumber';
 import readline from 'readline';
 import QRCode from 'qrcode';
 import { fileURLToPath } from 'url';
+import { DatabaseSync } from 'node:sqlite';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
+const SESSION_DIR = path.join(process.cwd(), 'session');
+const SESSION_DB = path.join(process.cwd(), 'session.db');
 import { smsg } from './lib/myfunc.js';
 import { compileAll } from './lib/compile.js';
 import makeWASocket, { DisconnectReason, fetchLatestBaileysVersion, Browsers, jidDecode, jidNormalizedUser, makeCacheableSignalKeyStore, delay, WAMessageStubType } from '@whiskeysockets/baileys';
@@ -81,6 +84,22 @@ global.botname = config.botName || "RAUFZEN MD BOT";
 global.themeemoji = "•";
 const pairingCode = !process.argv.includes("--qr-code");
 const useMobile = process.argv.includes("--mobile");
+let cachedAuth = null;
+let pairingAttempts = 0;
+async function getAuthHandle() {
+    if (!cachedAuth)
+        cachedAuth = await openAuthState({ dbPath: SESSION_DB });
+    return cachedAuth;
+}
+async function resetAuthHandle() {
+    if (cachedAuth) {
+        try {
+            cachedAuth.close();
+        }
+        catch (_e) { /* ignore */ }
+        cachedAuth = null;
+    }
+}
 let rl = null;
 let rlClosed = false;
 if (process.stdin.isTTY && !config.pairingNumber) {
@@ -113,18 +132,40 @@ process.on('SIGINT', () => {
     process.exit(0);
 });
 function ensureSessionDirectory() {
-    const sessionPath = path.join(__dirname, 'session');
+    const sessionPath = SESSION_DIR;
     if (!existsSync(sessionPath)) {
         mkdirSync(sessionPath, { recursive: true });
     }
     return sessionPath;
 }
+function readStoredCreds(dbPath) {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+        const row = db.prepare("SELECT value FROM creds WHERE key='__creds__'").get();
+        return row ? JSON.parse(row.value) : null;
+    }
+    finally {
+        db.close();
+    }
+}
 function hasValidSession() {
     try {
-        if (existsSync(path.join(__dirname, 'session.db'))) {
-            return true;
+        if (existsSync(SESSION_DB)) {
+            let creds = null;
+            try {
+                creds = readStoredCreds(SESSION_DB);
+            }
+            catch (e) {
+                printLog('warning', `Could not read session database (${e.message})`);
+                return false;
+            }
+            if (creds?.registered === true)
+                return true;
+            printLog('warning', 'Stored session is not registered. Clearing for fresh pairing...');
+            clearAuthState(SESSION_DIR, SESSION_DB);
+            return false;
         }
-        const credsPath = path.join(__dirname, 'session', 'creds.json');
+        const credsPath = path.join(SESSION_DIR, 'creds.json');
         if (!existsSync(credsPath))
             return false;
         const fileContent = fs.readFileSync(credsPath, 'utf8');
@@ -140,7 +181,7 @@ function hasValidSession() {
             }
             if (creds.registered === false) {
                 printLog('warning', 'Session not registered. Clearing for fresh pairing...');
-                clearAuthState(path.join(__dirname, 'session'), path.join(__dirname, 'session.db'));
+                clearAuthState(SESSION_DIR, SESSION_DB);
                 return false;
             }
             printLog('success', 'Valid and registered session credentials found');
@@ -194,7 +235,7 @@ async function startRaufzenDev() {
         const { version } = await fetchLatestBaileysVersion();
         ensureSessionDirectory();
         await delay(1000);
-        const { state, saveCreds } = await openAuthState({ dbPath: './session.db' });
+        const { state, saveCreds } = await getAuthHandle();
         const _saveCreds = async () => {
             ensureSessionDirectory();
             await saveCreds();
@@ -382,7 +423,7 @@ async function startRaufzenDev() {
                     rl.close();
                 process.exit(1);
             }
-            const doPairing = async (num, attempt = 1) => {
+            const doPairing = async (num) => {
                 try {
                     let code = await RaufzenDev.requestPairingCode(num);
                     code = code?.match(/.{1,4}/g)?.join("-") || code;
@@ -394,8 +435,16 @@ async function startRaufzenDev() {
                     }
                 }
                 catch (error) {
-                    if (attempt < 3) {
-                        clearAuthState('./session', './session.db');
+                    pairingAttempts += 1;
+                    if (pairingAttempts < 3) {
+                        printLog('warning', `Pairing failed (${pairingAttempts}/3): ${error?.message || error}. Retrying...`);
+                        try {
+                            RaufzenDev.ev.removeAllListeners();
+                            await RaufzenDev.end(undefined);
+                        }
+                        catch (_e) { /* ignore */ }
+                        await resetAuthHandle();
+                        clearAuthState(SESSION_DIR, SESSION_DB);
                         await delay(3000);
                         startRaufzenDev();
                     }
@@ -424,7 +473,13 @@ async function startRaufzenDev() {
             if (qr) {
                 if (isRegistered) {
                     printLog('warning', 'Session rejected by WhatsApp. Clearing and starting fresh pairing...');
-                    clearAuthState('./session', './session.db');
+                    try {
+                        RaufzenDev.ev.removeAllListeners();
+                        await RaufzenDev.end(undefined);
+                    }
+                    catch (_e) { /* ignore */ }
+                    await resetAuthHandle();
+                    clearAuthState(SESSION_DIR, SESSION_DB);
                     await delay(3000);
                     startRaufzenDev();
                     return;
@@ -439,6 +494,7 @@ async function startRaufzenDev() {
                 }
             }
             if (connection === "open") {
+                pairingAttempts = 0;
                 printLog('success', 'Bot connected successfully!');
                 try {
                     const setbioModule = await import('./plugins/setbio.js');
@@ -489,12 +545,14 @@ async function startRaufzenDev() {
             if (connection === 'close') {
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
                 if (statusCode === DisconnectReason.connectionReplaced) {
-                    printLog('error', 'Connection replaced by another session. Close the other session before reconnecting.');
-                    return;
+                    printLog('error', 'Connection replaced by another session. Exiting; close the other session before restarting.');
+                    await delay(1000);
+                    process.exit(0);
                 }
                 const shouldReconnect = statusCode !== DisconnectReason.loggedOut && statusCode !== 401;
                 if (statusCode === DisconnectReason.loggedOut || statusCode === 401) {
-                    clearAuthState('./session', './session.db');
+                    await resetAuthHandle();
+                    clearAuthState(SESSION_DIR, SESSION_DB);
                     await delay(3000);
                     startRaufzenDev();
                     return;

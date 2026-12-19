@@ -23,7 +23,11 @@
     "test:unit": "vitest run test/unit",
     "test:integration": "vitest run test/integration",
     "test:watch": "vitest",
-    "audit": "npm audit --omit=dev"
+    "audit": "npm audit --omit=dev",
+    "test:coverage": "vitest run --coverage",
+    "audit:ci": "npm audit --audit-level=high",
+    "verify": "npm run lint && npm test && npm run audit:ci",
+    "bench": "node scripts/bench.mjs"
   },
   "keywords": [
     "whatsapp-bot",
@@ -44,6 +48,9 @@
   },
   "license": "MIT",
   "author": "RAUFZEN",
+  "engines": {
+    "node": ">=24.0.0"
+  },
   "dependencies": {
     "@hapi/boom": "^10.0.1",
     "@whiskeysockets/baileys": "^7.2.4",
@@ -77,6 +84,7 @@
     "yt-search": "^2.12.1"
   },
   "devDependencies": {
+    "@vitest/coverage-v8": "^4.1.12",
     "eslint": "^10.0.2",
     "nodemon": "^3.1.14",
     "vitest": "^4.0.18"
@@ -89,8 +97,8 @@
     "yargs-parser": "^21.1.1"
   },
   "allowScripts": {
-    "@whiskeysockets/baileys@7.2.4": true,
-    "protobufjs@7.6.6": true,
-    "sharp@0.35.5": true
+    "@whiskeysockets/baileys": true,
+    "protobufjs": true,
+    "sharp": true
   }
 }

@@ -5,6 +5,11 @@ export default {
     category: 'general',
     description: 'Get, revoke, inspect or accept a community invite',
     usage: '.communityinvite <jid|code|link> [code|revoke|info|join]',
+    ownerOnly: false,
+    groupOnly: false,
+    adminOnly: false,
+    isPrefixless: false,
+    cooldown: 5,
     async handler(sock, message, args, context) {
         const chatId = context.chatId || message.key.remoteJid;
         const channelInfo = context.channelInfo || {};
@@ -20,6 +25,9 @@ export default {
         }
         try {
             const action = args[1]?.toLowerCase();
+            if (['join', 'revoke'].includes(action) && !context.isOwnerOrSudoCheck) {
+                return await sock.sendMessage(chatId, { text: '❌ Only the bot owner can do that.', ...channelInfo }, { quoted: message });
+            }
             if (action === 'info') {
                 const info = await sock.communityGetInviteInfo(inviteCode(args[0]));
                 return await sock.sendMessage(chatId, {

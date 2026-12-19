@@ -1,5 +1,5 @@
-import pkg from 'api-qasim';
-const RaufzenAny = pkg;
+import { createRequire } from 'module';
+const RaufzenAny = createRequire(import.meta.url)('api-qasim');
 import axios from 'axios';
 export default {
     command: 'apkdl',

@@ -1,5 +1,5 @@
-import pkg from 'api-qasim';
-const RaufzenAny = pkg;
+import { createRequire } from 'module';
+const RaufzenAny = createRequire(import.meta.url)('api-qasim');
 import { channelInfo } from '../lib/messageConfig.js';
 export default {
     command: 'wattpad',

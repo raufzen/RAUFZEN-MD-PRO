@@ -1,5 +1,5 @@
-import pkg from 'api-qasim';
-const RaufzenAny = pkg;
+import { createRequire } from 'module';
+const RaufzenAny = createRequire(import.meta.url)('api-qasim');
 export default {
     command: 'stext',
     aliases: ['fancytext', 'textstyle', 'styletext'],
